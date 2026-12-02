@@ -50,3 +50,63 @@ curl -fsS -X POST http://127.0.0.1:18421/auth/login \
 Worker 用坡度、雨强、横风、坡度与雨强的乘积拟合滴水距瓦唇的水平距离。模型为标准化岭回归，正则系数 0.75。最后一个台架自然日整组留出，训练样本只来自更早的台架日。模型保留标准化参数、系数、截距、输入范围和留出绝对误差。
 
 现场估计将瓦唇投影和预测距离相加，再加留出绝对误差的经验 P90 作为选样裕度。瓦版数据太少、留出日工况超出训练范围或者候选角度需外推时，服务会拒绝计算。超保护边界的候选留档为复样。签发须有两组符合计划雨强和横风容差的现场票，且测量录入人和签发人不同。模拟数据用固定公式和确定性偏差生成，模型和现场票用于演练业务顺序。
+
+## 整街一起试摆（040 街单）
+
+一条街的几跨檐段一次提交联试。请求体按跨报告 `tile_count`（用瓦数）、`rain_mm_h`/`crosswind_m_s`（工况）和 `candidates`（备选摆法）；每个摆法给 `tile_id` 或 `calibration_id`（也接受 `tile_code`+`tile_revision`）与 `slope_deg`（摆角）。服务对每个摆法复用同一口径计算 `estimated_upper_mm = 瓦唇投影 + 模型预测 + 留出 P90`，保护线为 `pedestrian_line_mm - clearance_mm`，余量 `margin_mm = 保护线 - 上界`。
+
+配瓦方案在“每跨选一个安全摆法”的全部组合中按**最大最小余量**挑选：先最大化离保护线最近一跨的余量，再最大化全街余量之和，请求中的备选顺序作确定性兜底。任一跨没有安全摆法、任一跨最新试摆为 `awaiting_field`（正在试摆）或 `signed`（已签字），整街返回 409 且不开单、不建试摆单、不扣瓦，并在 `candidate_diagnostics` 里给出每个落选摆法的原因。
+
+库存按瓦版记在 `tile_stock`。开单事务先按 `span_id` 顺序锁跨、再按 `tile_id` 顺序锁库存行；两街并发提交时库存行锁串行化，若首选方案的瓦量已被他街占用，就在同一余量排序下用**当前剩余库存**重选可行方案（响应 `plan.reselected_after_stock=true`）；仍无可行方案则整街 409 `insufficient_stock`。开单时每跨生成一条正式 `span_trials` 修订（可继续录现场票、签发），`street_order_items` 记录配瓦与余量，`tile_deductions` 记录扣瓦流水，扣瓦与试摆单在同一事务提交。
+
+断线重试带同一 `Idempotency-Key` 头（或请求体 `idempotency_key`/`order_code`）即可：重试返回原单（HTTP 200、`replayed=true`），不重复扣瓦、不重复建试摆单；`GET /street-orders/{id 或 order_code 或幂等键}` 可随时查原配瓦结果。
+
+主要接口（`operator`/`admin` 可写，任意登录角色可读）：
+
+```sh
+# 预览：只算不开，返回最大最小方案、全候选诊断与当前库存可行性
+curl -fsS -X POST http://127.0.0.1:18421/street-orders/preview \
+  -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d @street.json
+
+# 开单（幂等键也可放在请求体 idempotency_key；兼容 /streets/orders、/street-batches、/street-trials）
+curl -fsS -X POST http://127.0.0.1:18421/street-orders \
+  -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: enning-batch-20260205-01' -d @street.json
+
+curl -fsS http://127.0.0.1:18421/street-orders          -H "Authorization: Bearer $TOK"
+curl -fsS http://127.0.0.1:18421/street-orders/1        -H "Authorization: Bearer $TOK"
+curl -fsS http://127.0.0.1:18421/streets/ENNING          -H "Authorization: Bearer $TOK"
+curl -fsS http://127.0.0.1:18421/tile-stock              -H "Authorization: Bearer $TOK"
+curl -fsS -X PUT http://127.0.0.1:18421/tiles/1/stock   -H "Authorization: Bearer $TOK" \
+  -H 'Content-Type: application/json' -d '{"quantity":2400}'
+```
+
+`street.json` 示例（恩宁路两跨，瓦版用已拟合的标定 id；演示库种子为 `WK-21` 一版库存 2400、`WK-25` 二版库存 1800，街 `ENNING` 含 `ENNING-27A`、`ENNING-29B`）：
+
+```json
+{
+  "street_code": "ENNING",
+  "spans": [
+    {
+      "span_code": "ENNING-27A", "tile_count": 120,
+      "rain_mm_h": 90, "crosswind_m_s": 2,
+      "candidates": [
+        {"calibration_id": 1, "slope_deg": 26},
+        {"calibration_id": 2, "slope_deg": 18},
+        {"calibration_id": 2, "slope_deg": 10}
+      ]
+    },
+    {
+      "span_code": "ENNING-29B", "tile_count": 80,
+      "rain_mm_h": 30, "crosswind_m_s": -2,
+      "candidates": [
+        {"calibration_id": 1, "slope_deg": 26},
+        {"calibration_id": 2, "slope_deg": 26},
+        {"calibration_id": 2, "slope_deg": 18}
+      ]
+    }
+  ]
+}
+```
+
+上例在演示拟合下的最大最小解为 `ENNING-27A` 选 `WK-25` 二版 10°（上界 904.72 mm、余量 125.28 mm）、`ENNING-29B` 选 `WK-25` 二版 18°（上界 838.85 mm、余量 91.15 mm），瓶颈跨余量 91.15 mm，共扣 `WK-25` 二版 200 瓦。

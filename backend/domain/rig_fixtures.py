@@ -19,6 +19,17 @@ SPANS = (
     ),
 )
 
+# 整街试摆演示用的瓦版库存（瓦数）。首启写入，重启不覆盖已被扣减的余量。
+TILE_STOCK = (
+    ("WK-21", 1, 2400),
+    ("WK-25", 2, 1800),
+)
+
+# 恩宁路街分组：两跨檐段一起试摆。
+STREETS = (
+    ("ENNING", "恩宁路西关骑楼街", ("ENNING-27A", "ENNING-29B")),
+)
+
 
 def rain_sheets(tile_index):
     elevations = [

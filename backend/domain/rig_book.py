@@ -13,8 +13,9 @@ def tile(conn, tile_id, *, lock=False):
 def list_tiles(conn, offset, limit):
     return conn.execute(
         """
-        SELECT t.*, (SELECT count(*) FROM rain_trials r WHERE r.tile_id=t.id) AS rig_reading_count
-        FROM tile_profiles t ORDER BY code, revision DESC OFFSET %s LIMIT %s
+        SELECT t.*, (SELECT count(*) FROM rain_trials r WHERE r.tile_id=t.id) AS rig_reading_count,
+               COALESCE((SELECT s.quantity FROM tile_stock s WHERE s.tile_id=t.id), 0) AS stock_quantity
+        FROM tile_profiles t ORDER BY t.code, revision DESC OFFSET %s LIMIT %s
         """,
         (offset, limit),
     ).fetchall()
